@@ -1,25 +1,80 @@
-name: Copy homepage to GitHub
+name: Sync and deploy homepage
 on:
   push:
-    paths:
-      - .github/workflows/bootstrap-homepage.yml
+    branches: [main]
+    paths: ['.github/workflows/bootstrap-homepage.yml']
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: homepage-sync
+  cancel-in-progress: false
 jobs:
-  copy:
+  publish:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Copy the published homepage and portrait
+      - name: Check for conflicting GitHub edits
         run: |
-          curl --fail --location --retry 3 https://wenlong-zhu-research.sparklingpopcorn64.chatgpt.site/ -o index.html
-          curl --fail --location --retry 3 https://wenlong-zhu-research.sparklingpopcorn64.chatgpt.site/portrait.jpg -o portrait.jpg
-          grep -q "Wenlong Zhu" index.html
-      - name: Save files in this repository
+          if [ -f .homepage-sync-sha256 ]; then
+            sha256sum -c .homepage-sync-sha256
+          fi
+      - name: Fetch the published homepage
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.html portrait.jpg
-          git diff --cached --quiet || git commit -m "Add academic homepage and portrait"
-          git push
+          mkdir -p /tmp/homepage-sync
+          curl --fail --location --retry 3 --max-time 60 https://wenlong-zhu-research.sparklingpopcorn64.chatgpt.site/ -o /tmp/homepage-sync/index.html
+          curl --fail --location --retry 3 --max-time 60 https://wenlong-zhu-research.sparklingpopcorn64.chatgpt.site/portrait.jpg -o /tmp/homepage-sync/portrait.jpg
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path('/tmp/homepage-sync')
+          html = (root / 'index.html').read_text(encoding='utf-8')
+          html = re.sub(r'<script>\(function\(\)\{function c\(\)\{var b=a\.contentDocument.*?</script>(?=</body>)', '', html, flags=re.S)
+          if '<title>Wenlong Zhu | Research</title>' not in html or '</html>' not in html or 'portrait.jpg' not in html:
+              sys.exit('Unexpected homepage content; refusing to sync')
+          if not (root / 'portrait.jpg').read_bytes().startswith(b'\xff\xd8\xff'):
+              sys.exit('Unexpected portrait format; refusing to sync')
+          (root / 'index.html').write_text(html, encoding='utf-8')
+          PY
+          if [ ! -f .homepage-sync-sha256 ]; then
+            python3 - <<'PY'
+          import pathlib, re, sys
+          old = pathlib.Path('index.html').read_text(encoding='utf-8')
+          old = re.sub(r'<script>\(function\(\)\{function c\(\)\{var b=a\.contentDocument.*?</script>(?=</body>)', '', old, flags=re.S)
+          if old != pathlib.Path('/tmp/homepage-sync/index.html').read_text(encoding='utf-8'):
+              sys.exit('The two homepages differ; refusing to overwrite GitHub')
+          if pathlib.Path('portrait.jpg').read_bytes() != pathlib.Path('/tmp/homepage-sync/portrait.jpg').read_bytes():
+              sys.exit('The portraits differ; refusing to overwrite GitHub')
+          PY
+          fi
+          cp /tmp/homepage-sync/index.html index.html
+          cp /tmp/homepage-sync/portrait.jpg portrait.jpg
+          sha256sum index.html portrait.jpg > .homepage-sync-sha256
+      - name: Save a version in GitHub
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add index.html portrait.jpg .homepage-sync-sha256
+          if ! git diff --cached --quiet; then
+            git commit -m 'Sync published homepage'
+            git push
+          fi
+      - name: Prepare Pages
+        uses: actions/configure-pages@v5
+      - name: Prepare website files
+        run: |
+          mkdir -p _site
+          cp index.html portrait.jpg _site/
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - name: Deploy Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
